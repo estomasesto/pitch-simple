@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vocal Pitch Monitor</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+        .text-shadow {
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.2);
+        }
+        #cent-bar-container {
+            position: relative;
+            height: 12px;
+            width: 100%;
+            background-color: #e2e8f0;
+            border-radius: 9999px;
+            overflow: hidden;
+        }
+        #cent-bar-fill {
+            height: 100%;
+            transition: width 0.1s ease-out;
+            border-radius: 9999px;
+            background-color: #3b82f6; /* Azul por defecto */
+        }
+        .positive-cents {
+            background-color: #ef4444 !important; /* Rojo */
+        }
+        .negative-cents {
+            background-color: #22c55e !important; /* Verde */
+        }
+    </style>
+</head>
+<body class="bg-gray-100 dark:bg-gray-900 text-gray-900 dark:text-gray-100 flex items-center justify-center min-h-screen p-4">
+
+    <div class="w-full max-w-md p-6 bg-white dark:bg-gray-800 rounded-2xl shadow-xl flex flex-col items-center text-center">
+        <h1 class="text-3xl font-bold mb-2">Monitor de Tono</h1>
+        <p class="text-gray-600 dark:text-gray-400 mb-6">Canta o toca una nota para ver su afinación.</p>
+        
+        <div id="display-area" class="flex flex-col items-center justify-center p-8 mb-6 bg-gray-200 dark:bg-gray-700 rounded-xl w-full">
+            <div id="note-display" class="text-6xl font-bold mb-1 text-shadow">---</div>
+            <div id="cents-display" class="text-xl text-gray-600 dark:text-gray-400 font-semibold mb-4 text-shadow">-- CENTS</div>
+            
+            <!-- Contenedor para la barra de cents -->
+            <div id="cent-bar-container">
+                <div id="cent-bar-fill"></div>
+            </div>
+        </div>
+        
+        <button id="toggle-button" class="w-full px-6 py-3 font-bold text-white bg-blue-600 rounded-xl hover:bg-blue-700 transition-colors shadow-lg">
+            INICIAR
+        </button>
+        
+        <div id="message-box" class="mt-4 p-3 w-full bg-red-100 text-red-800 rounded-xl hidden">
+            Acceso al micrófono denegado. Por favor, permítelo en la configuración de tu navegador para usar la app.
+        </div>
+    </div>
+
+    <script>
+        // Los comentarios están en español para mayor claridad para el usuario.
+        
+        // --- Código del Pitch Detector (Autocorrelación) ---
+        // Este es el "cerebro" de la aplicación. Se ejecuta en un AudioWorklet para no bloquear
+        // el hilo principal de la UI.
+        const pitchProcessorBlob = new Blob([`
+            class PitchProcessor extends AudioWorkletProcessor {
+                // Parámetros de la detección
+                static get parameterDescriptors() {
+                    return [{
+                        name: 'threshold',
+                        defaultValue: 0.1,
+                        minValue: 0.0,
+                        maxValue: 1.0
+                    }];
+                }
+
+                constructor() {
+                    super();
+                    // Almacenamos el último valor de tono detectado
+                    this.lastPitch = null;
+                }
+
+                process(inputs, outputs, parameters) {
+                    const input = inputs[0];
+                    const inputChannel = input[0];
+                    if (!inputChannel) {
+                        return true;
+                    }
+
+                    const sampleRate = 44100; // La frecuencia de muestreo de Web Audio API
+
+                    // Implementación simplificada de Autocorrelación para detectar el tono.
+                    // Busca el pico en la función de autocorrelación para encontrar el período.
+                    const bufferSize = inputChannel.length;
+                    const maxPeriod = Math.round(sampleRate / 80); // Frecuencia más baja (80 Hz)
+                    const minPeriod = Math.round(sampleRate / 800); // Frecuencia más alta (800 Hz)
+                    const c = new Array(maxPeriod).fill(0);
+
+                    for (let t = 0; t < maxPeriod; t++) {
+                        for (let i = 0; i < bufferSize - t; i++) {
+                            c[t] += inputChannel[i] * inputChannel[i + t];
+                        }
+                    }
+
+                    // Encontramos el período con el mayor valor de autocorrelación
+                    let maxIndex = -1;
+                    let maxValue = -1;
+
+                    for (let i = minPeriod; i < maxPeriod; i++) {
+                        if (c[i] > maxValue) {
+                            maxValue = c[i];
+                            maxIndex = i;
+                        }
+                    }
+
+                    // Si no se encuentra un pico claro, no hay un tono detectable
+                    if (maxIndex === -1) {
+                        this.port.postMessage(null);
+                        return true;
+                    }
+
+                    // Calculamos la frecuencia a partir del período
+                    const detectedFrequency = sampleRate / maxIndex;
+                    
+                    // Enviamos el resultado al hilo principal de la UI
+                    this.port.postMessage(detectedFrequency);
+
+                    return true;
+                }
+            }
+
+            registerProcessor('pitch-processor', PitchProcessor);
+        `], { type: 'application/javascript' });
+
+        // URL para el AudioWorklet
+        const pitchProcessorURL = URL.createObjectURL(pitchProcessorBlob);
+
+        // --- Lógica del Hilo Principal (UI) ---
+        
+        // Elementos de la UI
+        const noteDisplay = document.getElementById('note-display');
+        const centsDisplay = document.getElementById('cents-display');
+        const toggleButton = document.getElementById('toggle-button');
+        const messageBox = document.getElementById('message-box');
+        const centBarFill = document.getElementById('cent-bar-fill');
+
+        let audioContext;
+        let audioSource;
+        let pitchProcessor;
+
+        const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+        const A4_FREQUENCY = 440; // Frecuencia base de A4
+        
+        // Función para convertir una frecuencia a una nota musical (nombre y octava)
+        function getNoteFromFrequency(frequency) {
+            if (frequency === 0) return { note: '---', octave: '', cents: 0 };
+            
+            // Calculamos la distancia en semitonos desde A4 (440 Hz)
+            const semitonesFromA4 = 12 * (Math.log(frequency / A4_FREQUENCY) / Math.log(2));
+            
+            // Redondeamos al semitono más cercano
+            const nearestSemitone = Math.round(semitonesFromA4);
+            
+            // Calculamos la desviación en cents
+            const cents = 100 * (semitonesFromA4 - nearestSemitone);
+            
+            // Calculamos la nota y la octava
+            const noteIndex = (nearestSemitone + 69) % 12; // 69 es el índice de A4 en la escala MIDI
+            const octave = Math.floor((nearestSemitone + 69) / 12) - 1;
+            
+            return {
+                note: NOTE_NAMES[noteIndex],
+                octave: octave,
+                cents: cents
+            };
+        }
+
+        // Función para actualizar la UI con la nota y los cents
+        function updateUI(frequency) {
+            const { note, octave, cents } = getNoteFromFrequency(frequency);
+            
+            // Actualizar la nota y octava
+            noteDisplay.textContent = `${note}${octave}`;
+            
+            // Actualizar los cents y la barra de visualización
+            const roundedCents = Math.round(cents);
+            centsDisplay.textContent = `${roundedCents} CENTS`;
+            
+            // Ajustar el ancho de la barra
+            // La barra va de 0 a 100%, mapeando -50 a +50 cents
+            const barWidth = Math.max(0, Math.min(100, 50 + roundedCents));
+            centBarFill.style.width = `${barWidth}%`;
+
+            // Cambiar el color de la barra
+            centBarFill.classList.remove('positive-cents', 'negative-cents');
+            if (roundedCents > 0) {
+                centBarFill.classList.add('positive-cents');
+            } else if (roundedCents < 0) {
+                centBarFill.classList.add('negative-cents');
+            } else {
+                centBarFill.classList.remove('positive-cents', 'negative-cents');
+            }
+        }
+        
+        // Función para iniciar el monitor
+        async function startMonitor() {
+            try {
+                // Solicitar acceso al micrófono
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                
+                // Crear un contexto de audio y una fuente
+                audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                    sampleRate: 44100
+                });
+                await audioContext.audioWorklet.addModule(pitchProcessorURL);
+                audioSource = audioContext.createMediaStreamSource(stream);
+                
+                // Conectar la fuente al procesador de tono
+                pitchProcessor = new AudioWorkletNode(audioContext, 'pitch-processor');
+                audioSource.connect(pitchProcessor);
+                pitchProcessor.connect(audioContext.destination);
+                
+                // Escuchar los mensajes del procesador de tono y actualizar la UI
+                pitchProcessor.port.onmessage = event => {
+                    const frequency = event.data;
+                    if (frequency) {
+                        updateUI(frequency);
+                    }
+                };
+                
+                // Actualizar la UI y el botón
+                noteDisplay.textContent = '...';
+                centsDisplay.textContent = 'ESCUCHANDO';
+                toggleButton.textContent = 'DETENER';
+                messageBox.classList.add('hidden');
+
+            } catch (err) {
+                // Manejar errores de permisos del micrófono
+                console.error('Error al acceder al micrófono:', err);
+                messageBox.classList.remove('hidden');
+                noteDisplay.textContent = '---';
+                centsDisplay.textContent = '-- CENTS';
+                toggleButton.textContent = 'INICIAR';
+                centBarFill.style.width = '50%';
+            }
+        }
+        
+        // Función para detener el monitor
+        function stopMonitor() {
+            if (audioContext && audioContext.state !== 'closed') {
+                audioContext.close().then(() => {
+                    noteDisplay.textContent = '---';
+                    centsDisplay.textContent = '-- CENTS';
+                    toggleButton.textContent = 'INICIAR';
+                    centBarFill.style.width = '50%';
+                    centBarFill.classList.remove('positive-cents', 'negative-cents');
+                    console.log('Monitor detenido.');
+                });
+            }
+        }
+
+        // Listener para el botón de iniciar/detener
+        toggleButton.addEventListener('click', () => {
+            if (audioContext && audioContext.state === 'running') {
+                stopMonitor();
+            } else {
+                startMonitor();
+            }
+        });
+        
+        // Asegurar que el contexto de audio se detenga al salir de la página
+        window.addEventListener('beforeunload', () => {
+            stopMonitor();
+        });
+
+    </script>
+</body>
+</html>
+
